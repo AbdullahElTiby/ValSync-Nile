@@ -6,13 +6,23 @@ IF ERRORLEVEL 1 (
     pause
     goto :eof
 )
-sc stop "ValSync"
-sc delete "ValSync"
-sc stop "ValSync-Voice"
-sc delete "ValSync-Voice"
-sc stop "WinDivert"
-sc delete "WinDivert"
-sc stop "WinDivert14"
-sc delete "WinDivert14"
+CALL :remove_service "ValSync"
+CALL :remove_service "ValSync-Voice"
+CALL :remove_service "WinDivert"
+CALL :remove_service "WinDivert1.4"
+CALL :remove_service "WinDivert14"
+echo.
 echo VALSYNC Nile services removed.
 pause
+goto :eof
+
+:remove_service
+sc query "%~1" >nul 2>&1
+IF ERRORLEVEL 1 (
+    echo   %~1 - not installed
+    goto :eof
+)
+sc stop "%~1" >nul 2>&1
+sc delete "%~1" >nul 2>&1
+echo   %~1 - removed
+goto :eof

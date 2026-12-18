@@ -1,0 +1,41 @@
+MIT License
+
+Copyright (c) 2026 Abdullah ElTiby / VALSYNC
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+
+Note on bundled third-party components
+
+The MIT license above applies to VALSYNC Nile's own code and documentation
+(the setup GUI, batch scripts, profiles, and blacklist). Bundled third-party
+components remain governed by their respective licenses and are not covered
+by the MIT license:
+
+- GoodbyeDPI 0.2.2 - Apache License 2.0: licenses/LICENSE-goodbyedpi.txt
+- zapret winws v72.13 - MIT: voice/licenses/LICENSE-zapret.txt
+- WinDivert 1.4 (in x86/ and x86_64/) and WinDivert 2.2.2 (in voice/) -
+  GNU LGPL v3: licenses/LICENSE-windivert.txt
+- Cygwin runtime (cygwin1.dll) - GNU LGPL v3 or later with the Cygwin
+  linking exception: voice/licenses/LICENSE-cygwin.txt
+- Fonts (Big Shoulders Display, Barlow Condensed) - SIL Open Font
+  License 1.1: gui/assets/OFL.txt
+
+See those files for the complete license texts and copyright notices.

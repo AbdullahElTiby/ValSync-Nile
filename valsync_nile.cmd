@@ -15,9 +15,12 @@ IF ERRORLEVEL 1 (
 
 :menu
 cls
+CALL :svc_status "ValSync" WEB_STATUS
+CALL :svc_status "ValSync-Voice" VOICE_STATUS
 echo ==========================================================
 echo   VALSYNC Nile
 echo   Works on WE (TE Data), Vodafone, Orange, Etisalat/e^&
+echo   ValSync service: %WEB_STATUS%   ValSync-Voice service: %VOICE_STATUS%
 echo ==========================================================
 echo.
 echo   Websites (window stays open while active):
@@ -70,11 +73,28 @@ goto menu
 
 :service
 CALL service_install.cmd
-goto end
+goto menu
 
 :remove
 CALL service_remove.cmd
+goto menu
 
 :end
 POPD
 ENDLOCAL
+goto :eof
+
+:svc_status
+set "%~2=Not installed"
+sc query "%~1" >nul 2>&1
+IF ERRORLEVEL 1 goto :eof
+set "%~2=STOPPED"
+sc query "%~1" | findstr /R /C:": 4 " >nul 2>&1
+IF NOT ERRORLEVEL 1 (set "%~2=RUNNING" & goto :eof)
+sc query "%~1" | findstr /R /C:": 2 " >nul 2>&1
+IF NOT ERRORLEVEL 1 (set "%~2=STARTING" & goto :eof)
+sc query "%~1" | findstr /R /C:": 3 " >nul 2>&1
+IF NOT ERRORLEVEL 1 (set "%~2=STOPPING" & goto :eof)
+sc query "%~1" | findstr /R /C:": 7 " >nul 2>&1
+IF NOT ERRORLEVEL 1 set "%~2=PAUSED"
+goto :eof

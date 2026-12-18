@@ -9,20 +9,40 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.ServiceProcess;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("VALSYNC Nile")]
+[assembly: AssemblyDescription("Unblocks websites and game voice chat on Egyptian ISPs")]
+[assembly: AssemblyCompany("VALSYNC")]
+[assembly: AssemblyProduct("VALSYNC Nile")]
+[assembly: AssemblyCopyright("Copyright © VALSYNC")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace ValSyncNile
 {
     static class Program
     {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -41,10 +61,58 @@ namespace ValSyncNile
             bool created;
             using (var mutex = new Mutex(true, "Global\\ValSyncNileSetup", out created))
             {
-                if (!created) return 0;
+                if (!created)
+                {
+                    IntPtr hWnd = FindWindow(null, "VALSYNC Nile");
+                    if (hWnd != IntPtr.Zero)
+                    {
+                        ShowWindow(hWnd, 9);
+                        SetForegroundWindow(hWnd);
+                    }
+                    return 0;
+                }
                 Application.Run(new MainForm(false));
             }
             return 0;
+        }
+    }
+
+    // ---------------------------------------------------------------- diagnostics log
+
+    static class Log
+    {
+        static readonly object Sync = new object();
+        const long MaxBytes = 256 * 1024;
+
+        public static string FilePath { get { return Path.Combine(Engine.Dir, "valsync.log"); } }
+
+        public static void Write(string message)
+        {
+            try
+            {
+                lock (Sync)
+                {
+                    Engine.EnsureOwnedDirectory(Engine.Dir);
+                    string path = FilePath;
+                    try
+                    {
+                        if (File.Exists(path) && new FileInfo(path).Length > MaxBytes)
+                        {
+                            string old = path + ".old";
+                            if (File.Exists(old)) File.Delete(old);
+                            File.Move(path, old);
+                        }
+                    }
+                    catch { }
+                    File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
+                }
+            }
+            catch { }
+        }
+
+        public static void Error(string message)
+        {
+            Write("ERROR: " + message);
         }
     }
 
@@ -52,9 +120,13 @@ namespace ValSyncNile
 
     static class Engine
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
         public const string WebService = "ValSync";
         public const string VoiceService = "ValSync-Voice";
+        public const int WebModes = 6;
+        public const int WebOff = 7;
+
+        static readonly string[] DriverNames = { "WinDivert", "WinDivert1.4", "WinDivert14" };
 
         public static readonly string Dir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ValSync-Nile");
@@ -75,7 +147,6 @@ namespace ValSyncNile
             "-1 -q " + Dns,
             "-9 --frag-by-sni " + Dns + " --blacklist \"{E}\\egypt-blacklist.txt\" --allow-no-sni",
         };
-        public const int WebModes = 6;
         // Modes tried by automatic detection, in order. 6 only covers listed sites, so it is not a candidate.
         public static readonly int[] DetectOrder = { 1, 2, 3, 4, 5 };
 
@@ -102,52 +173,329 @@ namespace ValSyncNile
 
         // ---- embedded engine files
 
+        public static string BlacklistPath { get { return Path.Combine(EngineDir, "egypt-blacklist.txt"); } }
+
+        static bool IsReparsePoint(string path)
+        {
+            try
+            {
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch { return true; }
+        }
+
+        static void CheckExistingDirectory(string path)
+        {
+            FileAttributes attrs;
+            try { attrs = File.GetAttributes(path); }
+            catch (Exception ex) { throw new IOException("Cannot inspect directory " + path + ": " + ex.Message, ex); }
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Refusing to use reparse point directory: " + path);
+            if ((attrs & FileAttributes.Directory) == 0)
+                throw new IOException("Expected a directory: " + path);
+        }
+
+        static void ApplyAdministratorsAcl(string path)
+        {
+            var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            security.AddAccessRule(new FileSystemAccessRule(admin, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            // Users may read (for logs/licenses) but cannot create or modify files.
+            security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+            Directory.SetAccessControl(path, security);
+        }
+
+        static void EnsureDirectory(string path, bool harden)
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (string.IsNullOrEmpty(root)) throw new IOException("Invalid directory path: " + path);
+            string current = root;
+            CheckExistingDirectory(current);
+            string[] parts = full.Substring(root.Length).Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string part in parts)
+            {
+                current = Path.Combine(current, part);
+                if (Directory.Exists(current))
+                {
+                    CheckExistingDirectory(current);
+                }
+                else
+                {
+                    if (File.Exists(current))
+                        throw new IOException("Expected a directory but found a file: " + current);
+                    Directory.CreateDirectory(current);
+                    CheckExistingDirectory(current);
+                }
+            }
+            if (harden) ApplyAdministratorsAcl(full);
+        }
+
+        public static void EnsureOwnedDirectory(string path)
+        {
+            EnsureDirectory(path, true);
+        }
+
+        public static void PrepareDirectories()
+        {
+            EnsureOwnedDirectory(Dir);
+            EnsureOwnedDirectory(EngineDir);
+        }
+
+        static bool IsBlacklistRel(string rel)
+        {
+            return string.Equals(rel, "engine\\egypt-blacklist.txt", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string StreamHash(Stream stream)
+        {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+        }
+
+        static string ResourceHash(Assembly asm, string name)
+        {
+            using (Stream src = asm.GetManifestResourceStream(name))
+            {
+                if (src == null) throw new FileNotFoundException("Missing embedded resource: " + name);
+                return StreamHash(src);
+            }
+        }
+
+        static string FileHash(string path)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                return StreamHash(fs);
+        }
+
+        static void CheckOverwriteTarget(string target)
+        {
+            if (File.Exists(target) && IsReparsePoint(target))
+                throw new IOException("Refusing to overwrite reparse point: " + target);
+        }
+
+        static void ExtractResource(Assembly asm, string name, string target)
+        {
+            string dir = Path.GetDirectoryName(target);
+            if (string.IsNullOrEmpty(dir)) throw new IOException("Invalid target path: " + target);
+            EnsureDirectory(dir, true);
+            CheckOverwriteTarget(target);
+            string temp = Path.Combine(dir, Path.GetFileName(target) + ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string expected = ResourceHash(asm, name);
+                using (Stream src = asm.GetManifestResourceStream(name))
+                {
+                    if (src == null) throw new FileNotFoundException("Missing embedded resource: " + name);
+                    using (var dst = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        src.CopyTo(dst);
+                        dst.Flush(true);
+                    }
+                }
+                string actual = FileHash(temp);
+                if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Extracted file hash mismatch: " + target);
+                if (File.Exists(target))
+                    File.Replace(temp, target, null);
+                else
+                    File.Move(temp, target);
+                temp = null;
+            }
+            finally
+            {
+                if (temp != null)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
+        }
+
+        static void WriteTextAtomic(string path, string text)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(dir)) throw new IOException("Invalid target path: " + path);
+            EnsureDirectory(dir, true);
+            CheckOverwriteTarget(path);
+            string temp = Path.Combine(dir, Path.GetFileName(path) + ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    writer.Write(text);
+                    writer.Flush();
+                    fs.Flush(true);
+                }
+                if (File.Exists(path))
+                    File.Replace(temp, path, null);
+                else
+                    File.Move(temp, path);
+                temp = null;
+            }
+            finally
+            {
+                if (temp != null)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
+        }
+
+        public static string EnsureBlacklist()
+        {
+            PrepareDirectories();
+            string target = BlacklistPath;
+            if (File.Exists(target) && !IsReparsePoint(target) && new FileInfo(target).Length > 0)
+                return target;
+            ExtractResource(Assembly.GetExecutingAssembly(), "engine/egypt-blacklist.txt", target);
+            Log.Write("Extracted default egypt-blacklist.txt");
+            return target;
+        }
+
         public static void Extract()
         {
+            PrepareDirectories();
             var asm = Assembly.GetExecutingAssembly();
-            string[] names = asm.GetManifestResourceNames().Where(n => n.StartsWith("engine/")).ToArray();
+            string[] names = asm.GetManifestResourceNames().Where(n => n.StartsWith("engine/", StringComparison.Ordinal)).ToArray();
             string versionFile = Path.Combine(EngineDir, "version.txt");
 
-            bool needed = !File.Exists(versionFile) || File.ReadAllText(versionFile).Trim() != Version;
+            string installedVersion = null;
+            try { if (File.Exists(versionFile)) installedVersion = File.ReadAllText(versionFile).Trim(); }
+            catch { installedVersion = null; }
+            bool needed = !string.Equals(installedVersion, Version, StringComparison.Ordinal);
             if (!needed)
-                needed = names.Any(n => !File.Exists(Path.Combine(Dir, n.Replace('/', '\\'))));
+            {
+                foreach (string name in names)
+                {
+                    string rel = name.Replace('/', '\\');
+                    string target = Path.Combine(Dir, rel);
+                    if (IsBlacklistRel(rel))
+                    {
+                        if (!File.Exists(target) || IsReparsePoint(target) || new FileInfo(target).Length == 0)
+                        {
+                            needed = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!File.Exists(target) || IsReparsePoint(target))
+                    {
+                        needed = true;
+                        break;
+                    }
+                    if (!string.Equals(ResourceHash(asm, name), FileHash(target), StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Write("Extracted file hash mismatch: " + rel);
+                        needed = true;
+                        break;
+                    }
+                }
+            }
             if (!needed) return;
 
-            // Running services lock their files; restart them after the update.
+            // Running services lock their files; restart them only after a successful extraction.
             bool webWasRunning = IsRunning(WebService), voiceWasRunning = IsRunning(VoiceService);
+            Log.Write("Extracting engine files (version " + Version + ", webRunning=" + webWasRunning + ", voiceRunning=" + voiceWasRunning + ")");
             Stop(VoiceService);
             Stop(WebService);
+            // WinDivert 1.4 registers itself as WinDivert1.4; stop all known driver services before overwriting files.
+            foreach (string driver in DriverNames) StopDriver(driver);
 
-            foreach (string name in names)
+            bool extracted = false;
+            try
             {
-                string target = Path.Combine(Dir, name.Replace('/', '\\'));
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                using (Stream src = asm.GetManifestResourceStream(name))
-                using (FileStream dst = File.Create(target))
-                    src.CopyTo(dst);
+                foreach (string name in names)
+                {
+                    string rel = name.Replace('/', '\\');
+                    string target = Path.Combine(Dir, rel);
+                    // Keep a user-edited blocked-sites list across upgrades and re-extractions.
+                    if (IsBlacklistRel(rel) && File.Exists(target) && !IsReparsePoint(target) && new FileInfo(target).Length > 0)
+                        continue;
+                    ExtractResource(asm, name, target);
+                }
+                WriteTextAtomic(versionFile, Version);
+                extracted = true;
+                Log.Write("Engine extraction complete");
             }
-            File.WriteAllText(versionFile, Version);
-
-            if (webWasRunning) Start(WebService);
-            if (voiceWasRunning) Start(VoiceService);
+            catch (Exception ex)
+            {
+                Log.Error("Engine extraction failed: " + ex);
+                throw;
+            }
+            finally
+            {
+                if (extracted)
+                {
+                    string restartError = null;
+                    if (webWasRunning && !Start(WebService))
+                        restartError = "ValSync service failed to restart after engine extraction";
+                    if (voiceWasRunning && !Start(VoiceService))
+                    {
+                        if (restartError == null) restartError = "ValSync-Voice service failed to restart after engine extraction";
+                        else restartError += "; ValSync-Voice service failed to restart after engine extraction";
+                    }
+                    if (restartError != null)
+                    {
+                        Log.Error("Engine restart failed: " + restartError);
+                        throw new InvalidOperationException(restartError);
+                    }
+                }
+            }
         }
 
         // ---- services (sc.exe, same commands as the .cmd scripts)
 
-        static int Sc(string arguments)
+        sealed class ScResult
         {
-            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"), arguments);
-            psi.CreateNoWindow = true;
-            psi.UseShellExecute = false;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            using (Process p = Process.Start(psi))
+            public int Code;
+            public string Output;
+        }
+
+        static ScResult Sc(string arguments) { return Sc(arguments, false); }
+
+        static ScResult Sc(string arguments, bool allowMissing)
+        {
+            var result = new ScResult();
+            try
             {
-                p.StandardOutput.ReadToEnd();
-                p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                return p.ExitCode;
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"), arguments);
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+                    Task<string> errTask = p.StandardError.ReadToEndAsync();
+                    p.WaitForExit();
+                    string stdout = outTask.Result;
+                    string stderr = errTask.Result;
+                    result.Code = p.ExitCode;
+                    result.Output = (stdout + Environment.NewLine + stderr).Trim();
+                }
             }
+            catch (Exception ex)
+            {
+                result.Code = -1;
+                result.Output = ex.Message;
+                Log.Write("sc.exe failed to run (" + arguments + "): " + ex.Message);
+                return result;
+            }
+            if (result.Code != 0)
+            {
+                bool expected = allowMissing && (result.Code == 1060 || result.Code == 1062);
+                if (!expected)
+                    Log.Write("sc.exe " + arguments + " exited with " + result.Code + ": " + result.Output);
+            }
+            return result;
         }
 
         public static ServiceControllerStatus? Status(string name)
@@ -158,6 +506,10 @@ namespace ValSyncNile
                     return sc.Status;
             }
             catch (InvalidOperationException)
+            {
+                return null;
+            }
+            catch (System.ComponentModel.Win32Exception)
             {
                 return null;
             }
@@ -172,48 +524,131 @@ namespace ValSyncNile
             return "\"" + ("\"" + exe + "\" " + args).Replace("\"", "\\\"") + "\"";
         }
 
-        public static void Install(string name, string display, string description, string exe, string args, bool autoStart)
+        public static bool Install(string name, string display, string description, string exe, string args, bool autoStart, out string error)
         {
+            error = null;
             string start = autoStart ? "auto" : "demand";
-            if (Exists(name))
-                Sc("config " + name + " binPath= " + BinPath(exe, args) + " start= " + start);
-            else
-                Sc("create " + name + " binPath= " + BinPath(exe, args) + " start= " + start + " DisplayName= \"" + display + "\"");
-            Sc("description " + name + " \"" + description + "\"");
+            var timer = Stopwatch.StartNew();
+            while (true)
+            {
+                bool exists = Exists(name);
+                ScResult r = exists
+                    ? Sc("config " + name + " binPath= " + BinPath(exe, args) + " start= " + start)
+                    : Sc("create " + name + " binPath= " + BinPath(exe, args) + " start= " + start + " DisplayName= \"" + display + "\"");
+                if (r.Code == 0) break;
+                if (r.Code == 1072 && timer.ElapsedMilliseconds < 3000)
+                {
+                    Log.Write("Service " + name + " is marked for deletion; retrying");
+                    Thread.Sleep(300);
+                    continue;
+                }
+                error = "sc.exe " + (exists ? "config " : "create ") + name + " failed (exit " + r.Code + "): " + r.Output;
+                Log.Write("Install failed: " + error);
+                return false;
+            }
+
+            ScResult desc = Sc("description " + name + " \"" + description + "\"");
+            if (desc.Code != 0)
+                Log.Write("Warning: could not set description for " + name + " (exit " + desc.Code + "): " + desc.Output);
+
+            ScResult fail = Sc("failure " + name + " reset= 86400 actions= restart/5000/restart/5000/restart/5000");
+            if (fail.Code != 0)
+                Log.Write("Warning: could not configure crash recovery for " + name + " (exit " + fail.Code + ")");
+
+            ScResult flag = Sc("failureflag " + name + " 1");
+            if (flag.Code != 0)
+                Log.Write("Warning: could not configure non-zero-exit failure recovery for " + name + " (exit " + flag.Code + ")");
+
+            Log.Write("Installed service " + name + " (autostart=" + autoStart + ")");
+            return true;
         }
 
         public static bool Start(string name)
         {
-            Sc("start " + name);
+            if (Status(name) == null)
+            {
+                Log.Write("Start " + name + " skipped: service does not exist");
+                return false;
+            }
+            ScResult r = Sc("start " + name);
+            Log.Write("Start " + name + " (sc exit " + r.Code + ")");
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < 10000)
             {
                 ServiceControllerStatus? s = Status(name);
-                if (s == ServiceControllerStatus.Running) return true;
+                if (s == ServiceControllerStatus.Running)
+                {
+                    Log.Write("Service " + name + " running");
+                    return true;
+                }
+                if (s == null)
+                {
+                    Log.Write("Service " + name + " disappeared while starting");
+                    return false;
+                }
                 // Exited right away: usually the antivirus removed or blocked the WinDivert driver.
-                if (s == ServiceControllerStatus.Stopped && timer.ElapsedMilliseconds > 1500) return false;
+                if (s == ServiceControllerStatus.Stopped && timer.ElapsedMilliseconds > 1500)
+                {
+                    Log.Write("Service " + name + " stopped immediately after start");
+                    return false;
+                }
                 Thread.Sleep(200);
             }
+            Log.Write("Service " + name + " did not start within timeout");
             return false;
         }
 
         public static void Stop(string name)
         {
             if (!Exists(name)) return;
-            Sc("stop " + name);
+            Log.Write("Stopping service " + name);
+            Sc("stop " + name, true);
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < 10000)
             {
                 ServiceControllerStatus? s = Status(name);
-                if (s == null || s == ServiceControllerStatus.Stopped) return;
+                if (s == null || s == ServiceControllerStatus.Stopped)
+                {
+                    Log.Write("Service " + name + " stopped");
+                    return;
+                }
                 Thread.Sleep(200);
+            }
+            Log.Write("Service " + name + " stop timed out");
+        }
+
+        static void StopDriver(string driver)
+        {
+            Log.Write("Stopping driver " + driver);
+            Sc("stop " + driver, true);
+            var timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < 5000)
+            {
+                ServiceControllerStatus? s = Status(driver);
+                if (s == null || s == ServiceControllerStatus.Stopped) break;
+                Thread.Sleep(150);
             }
         }
 
-        public static void Remove(string name)
+        public static bool Remove(string name)
         {
             Stop(name);
-            if (Exists(name)) Sc("delete " + name);
+            if (!Exists(name)) return true;
+            var timer = Stopwatch.StartNew();
+            while (true)
+            {
+                ScResult r = Sc("delete " + name, true);
+                Log.Write("Delete service " + name + " (sc exit " + r.Code + ")");
+                if (r.Code == 0 || r.Code == 1060 || r.Code == 1062) return true;
+                if (r.Code == 1072 && timer.ElapsedMilliseconds < 3000)
+                {
+                    Log.Write("Service " + name + " is marked for deletion; retrying");
+                    Thread.Sleep(300);
+                    continue;
+                }
+                Log.Error("Failed to delete service " + name + " (exit " + r.Code + "): " + r.Output);
+                return false;
+            }
         }
 
         public static void SetAutoStart(string name, bool autoStart)
@@ -221,18 +656,27 @@ namespace ValSyncNile
             if (Exists(name)) Sc("config " + name + " start= " + (autoStart ? "auto" : "demand"));
         }
 
-        public static void RemoveDrivers()
+        public static bool RemoveDrivers()
         {
-            foreach (string driver in new[] { "WinDivert", "WinDivert14" })
+            bool ok = true;
+            foreach (string driver in DriverNames)
             {
-                Sc("stop " + driver);
-                Sc("delete " + driver);
+                StopDriver(driver);
+                ScResult r = Sc("delete " + driver, true);
+                Log.Write("Delete driver " + driver + " (sc exit " + r.Code + ")");
+                if (r.Code != 0 && r.Code != 1060 && r.Code != 1062)
+                {
+                    Log.Error("Failed to delete driver " + driver + " (exit " + r.Code + "): " + r.Output);
+                    ok = false;
+                }
             }
+            return ok;
         }
 
         // ---- connection test against sites Egyptian ISPs block
 
-        public static readonly string[] TestUrls = { "https://www.madamasr.com/", "https://www.aljazeera.net/" };
+        public static readonly string[] TestUrls = { "https://www.madamasr.com/", "https://www.aljazeera.net/", "https://www.hrw.org/" };
+        static readonly string[] OnlineUrls = { "https://www.google.com/generate_204", "https://1.1.1.1/" };
 
         static Engine()
         {
@@ -250,28 +694,68 @@ namespace ValSyncNile
             try { DnsFlushResolverCache(); } catch { }
         }
 
+        static int WaitProbes(Task<bool>[] probes, CancellationToken ct)
+        {
+            while (true)
+            {
+                if (ct.IsCancellationRequested) return -1;
+                if (Task.WaitAll(probes, 100)) break;
+            }
+            if (ct.IsCancellationRequested) return -1;
+            return 0;
+        }
+
+        public static bool Online(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return false;
+            Task<bool>[] probes = OnlineUrls.Select(u => Task.Run(() => Probe(u, 5000, ct))).ToArray();
+            if (WaitProbes(probes, ct) < 0) return false;
+            bool ok = probes.Any(t => t.Result);
+            Log.Write("Internet connectivity probe: " + (ok ? "online" : "offline"));
+            return ok;
+        }
+
         // Number of test sites that answered. Any HTTP answer (even 403) means the block was bypassed.
+        // Returns -1 when cancelled.
         public static int Reachable()
         {
-            Task<bool>[] probes = TestUrls.Select(u => Task.Run(() => Probe(u))).ToArray();
-            Task.WaitAll(probes);
+            return Reachable(CancellationToken.None);
+        }
+
+        public static int Reachable(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return -1;
+            Task<bool>[] probes = TestUrls.Select(u => Task.Run(() =>
+            {
+                bool ok = Probe(u, 8000, ct);
+                if (!ct.IsCancellationRequested)
+                    Log.Write("Probe " + u + ": " + (ok ? "reachable" : "blocked"));
+                return ok;
+            })).ToArray();
+            if (WaitProbes(probes, ct) < 0) return -1;
             return probes.Count(t => t.Result);
         }
 
-        static bool Probe(string url)
+        static bool Probe(string url, int timeoutMs, CancellationToken ct)
         {
+            if (ct.IsCancellationRequested) return false;
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create(url);
-                request.Timeout = 8000;
-                request.ReadWriteTimeout = 8000;
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
                 request.KeepAlive = false;
                 request.AllowAutoRedirect = false;
                 request.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+                using (ct.Register(delegate
+                {
+                    try { request.Abort(); } catch { }
+                }))
                 using (request.GetResponse()) return true;
             }
             catch (WebException e)
             {
+                if (ct.IsCancellationRequested) return false;
                 if (e.Response == null) return false;
                 e.Response.Close();
                 return true;
@@ -280,6 +764,26 @@ namespace ValSyncNile
             {
                 return false;
             }
+        }
+
+        public static string FetchLatestRelease()
+        {
+            return FetchLatestRelease(CancellationToken.None);
+        }
+
+        public static string FetchLatestRelease(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+            var request = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/AbdullahElTiby/ValSync-Nile/releases/latest");
+            request.UserAgent = "VALSYNC-Nile/" + Version;
+            request.Accept = "application/vnd.github+json";
+            request.Timeout = 10000;
+            request.ReadWriteTimeout = 10000;
+            request.KeepAlive = false;
+            using (ct.Register(delegate { try { request.Abort(); } catch { } }))
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                return reader.ReadToEnd();
         }
 
         public static string SelfTest()
@@ -296,11 +800,12 @@ namespace ValSyncNile
 
     class Settings
     {
-        public int Web;          // 0 = automatic, 1-6 = fixed mode
+        public int Web;          // 0 = automatic, 1-6 = fixed mode, 7 = off (voice only)
         public int Detected;     // mode found by automatic detection, 0 = not yet
         public int Voice = 2;    // 0 off, 1 light, 2 full
         public bool AutoStart = true;
         public string Lang;
+        public bool Existed;
 
         static string FilePath { get { return Path.Combine(Engine.Dir, "settings.ini"); } }
 
@@ -310,14 +815,16 @@ namespace ValSyncNile
             s.Lang = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ar" ? "ar" : "en";
             try
             {
-                foreach (string line in File.ReadAllLines(FilePath))
+                string[] lines = File.ReadAllLines(FilePath);
+                s.Existed = true;
+                foreach (string line in lines)
                 {
                     int eq = line.IndexOf('=');
                     if (eq < 0) continue;
                     string key = line.Substring(0, eq).Trim(), value = line.Substring(eq + 1).Trim();
                     int n;
                     int.TryParse(value, out n);
-                    if (key == "web") s.Web = Math.Max(0, Math.Min(Engine.WebModes, n));
+                    if (key == "web") s.Web = Math.Max(0, Math.Min(Engine.WebOff, n));
                     else if (key == "detected") s.Detected = Math.Max(0, Math.Min(Engine.WebModes, n));
                     else if (key == "voice") s.Voice = Math.Max(0, Math.Min(2, n));
                     else if (key == "autostart") s.AutoStart = n != 0;
@@ -333,7 +840,7 @@ namespace ValSyncNile
         {
             try
             {
-                Directory.CreateDirectory(Engine.Dir);
+                Engine.EnsureOwnedDirectory(Engine.Dir);
                 File.WriteAllLines(FilePath, new[]
                 {
                     "web=" + Web, "detected=" + Detected, "voice=" + Voice,
@@ -342,6 +849,7 @@ namespace ValSyncNile
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
         }
     }
 
@@ -363,10 +871,16 @@ namespace ValSyncNile
             { "orb_on", new[] { "ON", "تشغيل" } },
             { "connect", new[] { "CONNECT", "اتصال" } },
             { "disconnect", new[] { "DISCONNECT", "قطع الاتصال" } },
+            { "cancel", new[] { "CANCEL", "إلغاء" } },
             { "detail_off", new[] { "Press Connect. Setup takes about a minute the first time.", "اضغط اتصال. أول مرة بتاخد حوالي دقيقة." } },
-            { "detail_on", new[] { "Websites: mode {0}   ·   Voice: {1}", "المواقع: الوضع {0}   ·   الصوت: {1}" } },
+            { "detail_none", new[] { "Choose Websites or Game Voice Chat to connect.", "اختر المواقع أو صوت الألعاب للاتصال." } },
+            { "detail_web_on", new[] { "Websites: mode {0}", "المواقع: الوضع {0}" } },
+            { "detail_web_off", new[] { "Websites: Off", "المواقع: متوقف" } },
+            { "detail_voice_on", new[] { "Voice: {0}", "الصوت: {0}" } },
+            { "detail_voice_off", new[] { "Voice: Off", "الصوت: متوقف" } },
             { "redetect", new[] { "Find best settings again", "ابحث عن أفضل إعدادات مرة تانية" } },
             { "websites", new[] { "WEBSITES", "المواقع" } },
+            { "editlist", new[] { "Edit list", "تعديل القائمة" } },
             { "voice", new[] { "GAME VOICE CHAT", "صوت الألعاب والمكالمات" } },
             { "web0", new[] { "Automatic — finds what works on your ISP", "تلقائي — يختار الأنسب لشبكتك" } },
             { "web1", new[] { "Mode 1 · Recommended", "الوضع 1 · موصى به" } },
@@ -375,6 +889,7 @@ namespace ValSyncNile
             { "web4", new[] { "Mode 4 · No DNS change", "الوضع 4 · بدون تغيير DNS" } },
             { "web5", new[] { "Mode 5 · Compatible (old routers)", "الوضع 5 · متوافق (راوترات قديمة)" } },
             { "web6", new[] { "Mode 6 · Blocked sites list only", "الوضع 6 · قائمة المواقع المحجوبة فقط" } },
+            { "web7", new[] { "Off — voice only", "إيقاف — صوت فقط" } },
             { "voice0", new[] { "Off", "إيقاف" } },
             { "voice1", new[] { "Light", "خفيف" } },
             { "voice2", new[] { "Full", "كامل" } },
@@ -386,23 +901,55 @@ namespace ValSyncNile
             { "note_off", new[] { "VALSYNC Nile runs in the background. After setup you can close this window.", "VALSYNC Nile بيشتغل في الخلفية. بعد الإعداد تقدر تقفل النافذة دي." } },
             { "note_on", new[] { "Done! You can close this window. Restart your game or Discord once so voice goes through.", "تمام! تقدر تقفل النافذة دي. اقفل اللعبة أو ديسكورد وافتحهم تاني مرة واحدة عشان الصوت يشتغل." } },
             { "uninstall", new[] { "Uninstall", "إزالة" } },
+            { "logs", new[] { "Logs", "السجل" } },
+            { "update_name", new[] { "Check for updates", "التحقق من التحديثات" } },
+            { "update_uptodate", new[] { "You have the latest version (v{0}).", "لديك أحدث إصدار (v{0})." } },
+            { "update_available", new[] {
+                "A newer version {0} is available (you have v{1}).\n\nOpen the download page?",
+                "يوجد إصدار أحدث {0} (لديك v{1}).\n\nهل تريد فتح صفحة التحميل؟" } },
+            { "update_error", new[] { "Couldn't check for updates right now.", "تعذر التحقق من التحديثات الآن." } },
             { "preparing", new[] { "Preparing…", "جاري التجهيز…" } },
             { "checking", new[] { "Checking your connection…", "جاري فحص الاتصال…" } },
             { "testing", new[] { "Testing mode {0} of {1}…", "جاري تجربة الوضع {0} من {1}…" } },
             { "connecting", new[] { "Connecting…", "جاري الاتصال…" } },
             { "disconnecting", new[] { "Disconnecting…", "جاري قطع الاتصال…" } },
+            { "closebusy", new[] { "VALSYNC Nile is still working. Please wait a moment.", "VALSYNC Nile ما زال يعمل. انتظر لحظة من فضلك." } },
+            { "nointernet", new[] {
+                "No internet connection.\n\nConnect to the internet and try again.",
+                "لا يوجد اتصال بالإنترنت.\n\nاتصل بالإنترنت وحاول مرة أخرى." } },
             { "noprofile", new[] {
-                "No mode fully opened the test sites, so VALSYNC Nile connected with the recommended mode.\n\nIf blocked sites still don't open, pick another mode under Websites.",
-                "مفيش وضع فتح مواقع الاختبار بالكامل، فـ VALSYNC Nile اتصل بالوضع الموصى به.\n\nلو المواقع المحجوبة لسه مش بتفتح، اختار وضع تاني من المواقع." } },
+                "No mode fully opened the test sites, so VALSYNC Nile connected with the recommended mode.\n\nIf blocked sites still don't open, pick another mode under Websites. If a site still fails to load, disable QUIC in your browser (for example chrome://flags/#enable-quic) and try again.",
+                "مفيش وضع فتح مواقع الاختبار بالكامل، فـ VALSYNC Nile اتصل بالوضع الموصى به.\n\nلو المواقع المحجوبة لسه مش بتفتح، اختار وضع تاني من المواقع. ولو موقع لسه مش بيفتح، عطّل QUIC في المتصفح (مثلاً chrome://flags/#enable-quic) وجرب تاني." } },
             { "startfail", new[] {
                 "VALSYNC Nile couldn't start. Your antivirus may have blocked or deleted its network driver (WinDivert).\n\nAdd VALSYNC Nile to your antivirus exclusions and press Connect again.",
                 "VALSYNC Nile مقدرش يشتغل. ممكن برنامج الحماية يكون منع أو مسح الدرايفر بتاعه (WinDivert).\n\nضيف VALSYNC Nile للاستثناءات في برنامج الحماية واضغط اتصال تاني." } },
+            { "voice_fail", new[] {
+                "Websites are working, but game voice chat failed to start. Your antivirus may have blocked its network driver (WinDivert).\n\nAdd VALSYNC Nile to your antivirus exclusions and try again.",
+                "المواقع شغالة، لكن صوت الألعاب فشل في التشغيل. ممكن برنامج الحماية يكون منع الدرايفر بتاعه (WinDivert).\n\nضيف VALSYNC Nile للاستثناءات في برنامج الحماية وجرب تاني." } },
+            { "web_fail", new[] {
+                "Game voice chat is working, but websites failed to start. Your antivirus may have blocked its network driver (WinDivert).\n\nAdd VALSYNC Nile to your antivirus exclusions and try again.",
+                "صوت الألعاب شغال، لكن المواقع فشلت في التشغيل. ممكن برنامج الحماية يكون منع الدرايفر بتاعه (WinDivert).\n\nضيف VALSYNC Nile للاستثناءات في برنامج الحماية وجرب تاني." } },
             { "uninstall_confirm", new[] {
                 "Remove VALSYNC Nile from this PC? This stops it and deletes its services and files.",
                 "عايز تشيل VALSYNC Nile من الجهاز؟ ده هيوقفه ويمسح الخدمات والملفات بتاعته." } },
             { "uninstalled", new[] {
                 "VALSYNC Nile was removed. You can now delete VALSYNC-Nile.exe.",
                 "تم إزالة VALSYNC Nile. تقدر دلوقتي تمسح VALSYNC-Nile.exe." } },
+            { "uninstall_incomplete", new[] {
+                "VALSYNC Nile could not be completely removed.\n\n{0}\n\nClose any programs that may be using its files and try again.",
+                "تعذرت إزالة VALSYNC Nile بالكامل.\n\n{0}\n\nاقفل البرامج اللي ممكن تكون بتستخدم ملفاته وجرب تاني." } },
+            { "disconnect_failed", new[] {
+                "Some services could not be removed. Please try again.",
+                "تعذرت إزالة بعض الخدمات. جرب تاني." } },
+            { "web_remove_fail", new[] {
+                "Websites are off, but the ValSync service could not be removed.\n\nClose any programs that may be using it and try again.",
+                "المواقع متوقفة، لكن خدمة ValSync مقدرتش تتشال.\n\nاقفل أي برامج ممكن تكون بتستخدمها وجرب تاني." } },
+            { "voice_remove_fail", new[] {
+                "Game Voice Chat is off, but the ValSync-Voice service could not be removed.\n\nClose any programs that may be using it and try again.",
+                "صوت الألعاب متوقف، لكن خدمة ValSync-Voice مقدرتش تتشال.\n\nاقفل أي برامج ممكن تكون بتستخدمها وجرب تاني." } },
+            { "remove_fail", new[] {
+                "Some VALSYNC Nile services could not be removed.\n\nClose any programs that may be using them and try again.",
+                "تعذرت إزالة بعض خدمات VALSYNC Nile.\n\nاقفل أي برامج ممكن تكون بتستخدمها وجرب تاني." } },
             { "error", new[] { "Something went wrong:\n\n{0}", "حصلت مشكلة:\n\n{0}" } },
         };
 
@@ -413,6 +960,11 @@ namespace ValSyncNile
 
     static class Brand
     {
+        public static readonly float DpiScale = SystemDpi() / 96f;
+        static float SystemDpi() { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX; }
+        public static float Scale(float v) { return v * DpiScale; }
+        public static int Px(int v) { return (int)Math.Round(v * DpiScale); }
+
         public static readonly Color Bg = ColorTranslator.FromHtml("#0A141E");
         public static readonly Color Surface = ColorTranslator.FromHtml("#17202B");
         public static readonly Color Elevated = ColorTranslator.FromHtml("#212B35");
@@ -453,6 +1005,7 @@ namespace ValSyncNile
         }
 
         // The brand fonts have no Arabic glyphs, so Arabic always uses Segoe UI.
+        // GDI+ sizes in points already scale with the screen DPI; do not multiply by DpiScale here.
         public static Font Display(float size)
         {
             if (L.Rtl || display == null) return new Font("Segoe UI", size * 0.8f, FontStyle.Bold);
@@ -474,7 +1027,11 @@ namespace ValSyncNile
         public static Image Logo()
         {
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("img/logo.png"))
-                return s == null ? null : new Bitmap(s);
+            {
+                if (s == null) return null;
+                using (var tmp = new Bitmap(s))
+                    return new Bitmap(tmp);
+            }
         }
 
         // Valorant-style rectangle with two cut corners.
@@ -514,6 +1071,15 @@ namespace ValSyncNile
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         }
+
+        public static void DrawFocus(Graphics g, RectangleF r)
+        {
+            using (var p = new Pen(Gold, Math.Max(1f, Scale(1.5f))))
+            {
+                p.DashStyle = DashStyle.Dot;
+                g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- custom controls
@@ -525,6 +1091,16 @@ namespace ValSyncNile
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
             BackColor = Color.Transparent;
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            if (k == Keys.Space || k == Keys.Enter || k == Keys.Left || k == Keys.Right) return true;
+            return base.IsInputKey(keyData);
         }
     }
 
@@ -548,28 +1124,35 @@ namespace ValSyncNile
             set { state = value; timer.Enabled = value == State.Busy; Invalidate(); }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) timer.Dispose();
+            base.Dispose(disposing);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             Brand.Quality(g);
-            float cx = Width / 2f, cy = Height / 2f, r = Math.Min(Width, Height) / 2f - 6;
+            float cx = Width / 2f, cy = Height / 2f, r = Math.Min(Width, Height) / 2f - Brand.Scale(6f);
             Color accent = state == State.On ? Brand.Cyan : state == State.Busy ? Brand.Gold : Brand.Line;
 
             if (state == State.On)
             {
                 // Soft glow rings.
                 for (int i = 3; i >= 1; i--)
-                    using (var glow = new Pen(Color.FromArgb(18 * i, accent), 10 - 2 * i))
-                        g.DrawPolygon(glow, Brand.Hexagon(cx, cy, r - 2 + i * 2, 0));
+                    using (var glow = new Pen(Color.FromArgb(18 * i, accent), Brand.Scale(10 - 2 * i)))
+                        g.DrawPolygon(glow, Brand.Hexagon(cx, cy, r - Brand.Scale(2f) + i * Brand.Scale(2f), 0));
             }
 
-            using (var outer = new Pen(accent, 3))
+            float outerWidth = Math.Max(1f, Brand.Scale(3f));
+            using (var outer = new Pen(accent, outerWidth))
             {
                 if (state == State.Busy)
                 {
                     // Two opposite edges light up and rotate.
                     PointF[] hex = Brand.Hexagon(cx, cy, r, 0);
-                    using (var dim = new Pen(Brand.Line, 3)) g.DrawPolygon(dim, hex);
+                    using (var dim = new Pen(Brand.Line, outerWidth)) g.DrawPolygon(dim, hex);
                     int edge = (int)(spin / 60) % 6;
                     g.DrawLine(outer, hex[edge], hex[(edge + 1) % 6]);
                     g.DrawLine(outer, hex[(edge + 3) % 6], hex[(edge + 4) % 6]);
@@ -582,7 +1165,7 @@ namespace ValSyncNile
 
             using (var fill = new SolidBrush(state == State.On ? Color.FromArgb(40, Brand.Cyan) : Brand.Surface))
                 g.FillPolygon(fill, Brand.Hexagon(cx, cy, r * 0.74f, 0));
-            using (var inner = new Pen(Color.FromArgb(state == State.Off ? 255 : 160, state == State.Off ? Brand.Elevated : accent), 2))
+            using (var inner = new Pen(Color.FromArgb(state == State.Off ? 255 : 160, state == State.Off ? Brand.Elevated : accent), Math.Max(1f, Brand.Scale(2f))))
                 g.DrawPolygon(inner, Brand.Hexagon(cx, cy, r * 0.74f, 0));
 
             using (Font f = Brand.Display(26))
@@ -598,18 +1181,36 @@ namespace ValSyncNile
         public float FontSize = 19;
         bool hover;
 
-        public HudButton() { Cursor = Cursors.Hand; }
+        public HudButton()
+        {
+            AccessibleRole = AccessibleRole.PushButton;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
+        }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             Brand.Quality(g);
             var r = new RectangleF(1, 1, Width - 3, Height - 3);
-            using (GraphicsPath path = Brand.Chamfer(r, 12))
+            using (GraphicsPath path = Brand.Chamfer(r, Brand.Scale(12f)))
             {
                 Color text;
                 if (!Enabled)
@@ -620,7 +1221,7 @@ namespace ValSyncNile
                 else if (Outlined)
                 {
                     using (var b = new SolidBrush(hover ? Color.FromArgb(30, Brand.Red) : Brand.Bg)) g.FillPath(b, path);
-                    using (var p = new Pen(Brand.Red, 2)) g.DrawPath(p, path);
+                    using (var p = new Pen(Brand.Red, Math.Max(1f, Brand.Scale(2f)))) g.DrawPath(p, path);
                     text = Brand.Red;
                 }
                 else
@@ -632,6 +1233,17 @@ namespace ValSyncNile
                 using (var b = new SolidBrush(text))
                 using (StringFormat sf = Brand.Centered())
                     g.DrawString(Text, f, b, r, sf);
+                if (Focused && ShowFocusCues)
+                {
+                    var fr = new RectangleF(4, 4, Width - 9, Height - 9);
+                    if (fr.Width > 2 && fr.Height > 2)
+                        using (GraphicsPath fp = Brand.Chamfer(fr, Brand.Scale(9f)))
+                        using (var p = new Pen(Brand.Gold, Math.Max(1f, Brand.Scale(1.5f))))
+                        {
+                            p.DashStyle = DashStyle.Dot;
+                            g.DrawPath(p, fp);
+                        }
+                }
             }
         }
 
@@ -645,7 +1257,13 @@ namespace ValSyncNile
         int hover = -1;
         public event EventHandler SelectedChanged;
 
-        public Segmented() { Cursor = Cursors.Hand; }
+        public Segmented()
+        {
+            AccessibleRole = AccessibleRole.Grouping;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
+        }
 
         public int Selected
         {
@@ -672,17 +1290,34 @@ namespace ValSyncNile
         }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
 
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled || Items.Length == 0) return;
+            int delta = 0;
+            if (e.KeyCode == Keys.Right) delta = L.Rtl ? -1 : 1;
+            else if (e.KeyCode == Keys.Left) delta = L.Rtl ? 1 : -1;
+            if (delta == 0) return;
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            int next = Math.Max(0, Math.Min(Items.Length - 1, selected + delta));
+            if (next == selected) return;
+            Selected = next;
+            if (SelectedChanged != null) SelectedChanged(this, EventArgs.Empty);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             Brand.Quality(g);
             float w = (Width - 1f) / Math.Max(1, Items.Length);
             using (var bg = new SolidBrush(Brand.Bg)) g.FillRectangle(bg, 0, 0, Width - 1, Height - 1);
-            using (var border = new Pen(Brand.Line)) g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            using (var border = new Pen(Brand.Line, Math.Max(1f, Brand.Scale(1f)))) g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            float gap = Brand.Scale(3f);
             for (int i = 0; i < Items.Length; i++)
             {
                 int slot = L.Rtl ? Items.Length - 1 - i : i;
-                var r = new RectangleF(slot * w + 3, 3, w - 6, Height - 7);
+                var r = new RectangleF(slot * w + gap, gap, w - gap * 2, Height - Brand.Scale(7f));
                 bool sel = i == selected;
                 if (sel)
                     using (var b = new SolidBrush(Enabled ? Brand.Red : Brand.Elevated)) g.FillRectangle(b, r);
@@ -693,6 +1328,8 @@ namespace ValSyncNile
                 using (StringFormat sf = Brand.Centered())
                     g.DrawString(L.Rtl ? Items[i] : Items[i].ToUpperInvariant(), f, b, r, sf);
             }
+            if (Focused && ShowFocusCues)
+                Brand.DrawFocus(g, new RectangleF(2, 2, Width - 5, Height - 5));
         }
     }
 
@@ -701,7 +1338,13 @@ namespace ValSyncNile
         bool on;
         public event EventHandler CheckedChanged;
 
-        public Toggle() { Cursor = Cursors.Hand; }
+        public Toggle()
+        {
+            AccessibleRole = AccessibleRole.CheckButton;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
+        }
 
         public bool Checked
         {
@@ -709,30 +1352,52 @@ namespace ValSyncNile
             set { on = value; Invalidate(); }
         }
 
+        void ToggleState()
+        {
+            Checked = !on;
+            if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+        }
+
         protected override void OnMouseClick(MouseEventArgs e)
         {
             if (!Enabled) return;
-            Checked = !on;
-            if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+            ToggleState();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                ToggleState();
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             Brand.Quality(g);
-            float h = Height - 2, w = Width - 2;
+            float pad = Brand.Scale(1f);
+            float h = Height - pad * 2, w = Width - pad * 2;
             using (var track = new GraphicsPath())
             {
-                track.AddArc(1, 1, h, h, 90, 180);
-                track.AddArc(w - h + 1, 1, h, h, 270, 180);
+                track.AddArc(pad, pad, h, h, 90, 180);
+                track.AddArc(w - h + pad, pad, h, h, 270, 180);
                 track.CloseFigure();
                 using (var b = new SolidBrush(on ? Color.FromArgb(70, Brand.Cyan) : Brand.Bg)) g.FillPath(b, track);
-                using (var p = new Pen(on ? Brand.Cyan : Brand.Line, 1.5f)) g.DrawPath(p, track);
+                using (var p = new Pen(on ? Brand.Cyan : Brand.Line, Math.Max(1f, Brand.Scale(1.5f)))) g.DrawPath(p, track);
             }
             // Knob moves toward the reading direction's end when on.
             bool right = on != L.Rtl;
-            float knob = h - 8, x = right ? w - knob - 3 : 5;
-            using (var b = new SolidBrush(on ? Brand.Cyan : Brand.TextDim)) g.FillEllipse(b, x, 5, knob, knob);
+            float knob = Math.Max(1f, h - Brand.Scale(8f));
+            float x = right ? w - knob - Brand.Scale(3f) : Brand.Scale(5f);
+            float y = Brand.Scale(5f);
+            using (var b = new SolidBrush(on ? Brand.Cyan : Brand.TextDim)) g.FillEllipse(b, x, y, knob, knob);
+            if (Focused && ShowFocusCues)
+                Brand.DrawFocus(g, new RectangleF(0.5f, 0.5f, Width - 2f, Height - 2f));
         }
     }
 
@@ -746,7 +1411,7 @@ namespace ValSyncNile
             FlatStyle = FlatStyle.Flat;
             BackColor = Brand.Bg;
             ForeColor = Brand.Text;
-            ItemHeight = 26;
+            ItemHeight = Brand.Px(26);
             Cursor = Cursors.Hand;
         }
 
@@ -755,16 +1420,19 @@ namespace ValSyncNile
             if (e.Index < 0) return;
             bool hot = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
             using (var b = new SolidBrush(hot ? Brand.Elevated : Brand.Bg)) e.Graphics.FillRectangle(b, e.Bounds);
+            int accentW = Brand.Px(3);
             if (hot) using (var accent = new SolidBrush(Brand.Red))
-                e.Graphics.FillRectangle(accent, L.Rtl ? e.Bounds.Right - 3 : e.Bounds.Left, e.Bounds.Top, 3, e.Bounds.Height);
+                e.Graphics.FillRectangle(accent, L.Rtl ? e.Bounds.Right - accentW : e.Bounds.Left, e.Bounds.Top, accentW, e.Bounds.Height);
             Brand.Quality(e.Graphics);
-            var sf = new StringFormat { LineAlignment = StringAlignment.Center };
-            if (L.Rtl) sf.FormatFlags |= StringFormatFlags.DirectionRightToLeft;
-            var r = new RectangleF(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 20, e.Bounds.Height);
-            using (Font f = Brand.Ui(13))
-            using (var t = new SolidBrush(Enabled ? Brand.Text : Brand.TextDim))
-                e.Graphics.DrawString(Items[e.Index].ToString(), f, t, r, sf);
-            sf.Dispose();
+            using (var sf = new StringFormat { LineAlignment = StringAlignment.Center })
+            {
+                if (L.Rtl) sf.FormatFlags |= StringFormatFlags.DirectionRightToLeft;
+                int pad = Brand.Px(10);
+                var r = new RectangleF(e.Bounds.X + pad, e.Bounds.Y, e.Bounds.Width - pad * 2, e.Bounds.Height);
+                using (Font f = Brand.Ui(13))
+                using (var t = new SolidBrush(Enabled ? Brand.Text : Brand.TextDim))
+                    e.Graphics.DrawString(Items[e.Index].ToString(), f, t, r, sf);
+            }
         }
     }
 
@@ -774,10 +1442,30 @@ namespace ValSyncNile
         public float FontSize = 11;
         public bool Underline = true;
         public StringAlignment Align = StringAlignment.Center;
+        public bool Clickable = true;
 
-        public LinkText() { Cursor = Cursors.Hand; }
+        public LinkText()
+        {
+            AccessibleRole = AccessibleRole.Link;
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.Selectable, true);
+            TabStop = true;
+        }
+
         protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Clickable || !Enabled) return;
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -790,13 +1478,24 @@ namespace ValSyncNile
                 sf.Alignment = Align;
                 e.Graphics.DrawString(Text, f, b, new RectangleF(0, 0, Width, Height), sf);
             }
+            if (Clickable && Focused && ShowFocusCues)
+                Brand.DrawFocus(e.Graphics, new RectangleF(1, 1, Width - 3, Height - 3));
         }
     }
 
     // Plain painted text (labels with brand fonts and RTL support).
     class TextLine : LinkText
     {
-        public TextLine() { Cursor = Cursors.Default; Underline = false; Ink = Brand.TextDim; }
+        public TextLine()
+        {
+            AccessibleRole = AccessibleRole.StaticText;
+            Cursor = Cursors.Default;
+            Underline = false;
+            Ink = Brand.TextDim;
+            Clickable = false;
+            TabStop = false;
+            SetStyle(ControlStyles.Selectable, false);
+        }
         public bool Strong = true;
         public bool Display;
 
@@ -824,10 +1523,11 @@ namespace ValSyncNile
         protected override void OnPaint(PaintEventArgs e)
         {
             Brand.Quality(e.Graphics);
-            using (var p = new Pen(Brand.Line)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            using (var p = new Pen(Brand.Line, Math.Max(1f, Brand.Scale(1f)))) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
             // Red tick at the top corner, like the VALSYNC HUD panels.
+            int tickW = Brand.Px(40), tickH = Math.Max(1, Brand.Px(3));
             using (var b = new SolidBrush(Brand.Red))
-                e.Graphics.FillRectangle(b, L.Rtl ? Width - 40 : 0, 0, 40, 3);
+                e.Graphics.FillRectangle(b, L.Rtl ? Width - tickW : 0, 0, tickW, tickH);
         }
     }
 
@@ -835,9 +1535,25 @@ namespace ValSyncNile
 
     class MainForm : Form
     {
+        class ApplyResult
+        {
+            public bool WebOk = true;
+            public bool VoiceOk = true;
+            public bool WebRemovalFailed;
+            public bool VoiceRemovalFailed;
+            public string ErrorDetail = "";
+        }
+
         readonly bool preview;
         Settings settings;
         bool busy, connected;
+        bool webRunning, voiceRunning;
+        bool detecting;
+        bool closeAfterWork;
+        bool checkingUpdate;
+        bool autoStartUpdating;
+        CancellationTokenSource cts;
+        CancellationTokenSource updateCts;
 
         readonly Image logo;
         readonly TextLine title = new TextLine { Display = true, FontSize = 26, Ink = Color.White };
@@ -850,6 +1566,7 @@ namespace ValSyncNile
         readonly LinkText redetect = new LinkText { FontSize = 10.5f };
         readonly Card card = new Card();
         readonly TextLine websitesLabel = new TextLine { FontSize = 10.5f, Ink = Brand.TextDim };
+        readonly LinkText editList = new LinkText { FontSize = 10, Ink = Brand.Cyan };
         readonly BrandCombo webCombo = new BrandCombo();
         readonly TextLine voiceLabel = new TextLine { FontSize = 10.5f, Ink = Brand.TextDim };
         readonly Segmented voiceSeg = new Segmented();
@@ -858,13 +1575,37 @@ namespace ValSyncNile
         readonly TextLine autoStartLabel = new TextLine { FontSize = 12, Ink = Brand.Text };
         readonly TextLine note = new TextLine { FontSize = 10.5f, Strong = false };
         readonly LinkText uninstall = new LinkText { FontSize = 10, Ink = Brand.TextDim };
-        readonly TextLine version = new TextLine { FontSize = 10, Strong = false, Ink = Brand.Line };
+        readonly LinkText logsLink = new LinkText { FontSize = 10, Ink = Brand.TextDim };
+        readonly LinkText version = new LinkText { FontSize = 10, Ink = Brand.TextDim, Underline = false };
 
         public MainForm(bool preview)
         {
             this.preview = preview;
             Brand.LoadFonts();
             settings = preview ? new Settings { Lang = "en" } : Settings.Load();
+            if (!preview && !settings.Existed)
+            {
+                bool web = Engine.IsRunning(Engine.WebService);
+                bool voice = Engine.IsRunning(Engine.VoiceService);
+                Log.Write("Startup probe (no settings.ini): ValSync=" + web + ", ValSync-Voice=" + voice);
+                if (voice && !web)
+                {
+                    settings.Web = Engine.WebOff;
+                    if (settings.Voice == 0) settings.Voice = 2;
+                }
+                else if (web && !voice)
+                {
+                    settings.Voice = 0;
+                    if (settings.Web == Engine.WebOff) settings.Web = 0;
+                }
+                else if (web && voice)
+                {
+                    if (settings.Voice == 0) settings.Voice = 2;
+                    if (settings.Web == Engine.WebOff) settings.Web = 0;
+                }
+                settings.Save();
+                settings.Existed = true;
+            }
             L.Lang = settings.Lang;
             logo = Brand.Logo();
 
@@ -879,8 +1620,8 @@ namespace ValSyncNile
             DoubleBuffered = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            Controls.AddRange(new Control[] { title, subtitle, langButton, orb, status, detail, connectButton, redetect, card, note, uninstall, version });
-            card.Controls.AddRange(new Control[] { websitesLabel, webCombo, voiceLabel, voiceSeg, voiceHint, autoStart, autoStartLabel });
+            Controls.AddRange(new Control[] { title, subtitle, langButton, orb, status, detail, connectButton, redetect, card, note, uninstall, logsLink, version });
+            card.Controls.AddRange(new Control[] { websitesLabel, editList, webCombo, voiceLabel, voiceSeg, voiceHint, autoStart, autoStartLabel });
             version.Text = "v" + Engine.Version;
 
             langButton.Click += delegate { settings.Lang = L.Rtl ? "en" : "ar"; L.Lang = settings.Lang; settings.Save(); ApplyLanguage(); };
@@ -890,9 +1631,36 @@ namespace ValSyncNile
             voiceSeg.SelectedChanged += OnSettingChanged;
             autoStart.CheckedChanged += OnAutoStartChanged;
             uninstall.Click += OnUninstallClick;
+            editList.Click += OnEditListClick;
+            logsLink.Click += OnLogsClick;
+            version.Click += OnVersionClick;
 
             ApplyLanguage();
             ResumeLayout(false);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (logo != null) logo.Dispose();
+                if (cts != null)
+                {
+                    try { cts.Cancel(); } catch { }
+                    cts.Dispose();
+                    cts = null;
+                }
+                if (updateCts != null)
+                {
+                    try { updateCts.Cancel(); } catch { }
+                }
+            }
+            base.Dispose(disposing);
+        }
+
+        bool CanShowUi()
+        {
+            return !IsDisposed && !Disposing && IsHandleCreated;
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -920,6 +1688,32 @@ namespace ValSyncNile
             }
             busy = false;
             RefreshState();
+            if (closeAfterWork)
+            {
+                closeAfterWork = false;
+                Close();
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (e.Cancel) return;
+            if (busy)
+            {
+                if (detecting && cts != null)
+                {
+                    Log.Write("Close requested during detection; cancelling detection");
+                    try { cts.Cancel(); } catch { }
+                    closeAfterWork = true;
+                    e.Cancel = true;
+                    return;
+                }
+                Log.Write("Close blocked while operation in progress");
+                e.Cancel = true;
+                if (e.CloseReason == CloseReason.UserClosing)
+                    Message(L.T("closebusy"), MessageBoxIcon.Information);
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -929,8 +1723,9 @@ namespace ValSyncNile
             // Blueprint grid + header band.
             using (var grid = new Pen(Color.FromArgb(10, Brand.Cyan)))
             {
-                for (int x = 0; x < ClientSize.Width; x += 22) g.DrawLine(grid, x, 0, x, ClientSize.Height);
-                for (int y = 0; y < ClientSize.Height; y += 22) g.DrawLine(grid, 0, y, ClientSize.Width, y);
+                int step = Math.Max(1, Px(22));
+                for (int x = 0; x < ClientSize.Width; x += step) g.DrawLine(grid, x, 0, x, ClientSize.Height);
+                for (int y = 0; y < ClientSize.Height; y += step) g.DrawLine(grid, 0, y, ClientSize.Width, y);
             }
             int header = Px(84);
             using (var band = new SolidBrush(Color.FromArgb(235, Brand.Surface))) g.FillRectangle(band, 0, 0, ClientSize.Width, header);
@@ -943,9 +1738,7 @@ namespace ValSyncNile
             }
         }
 
-        static readonly float Dpi = SystemDpi();
-        static float SystemDpi() { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX; }
-        static int Px(int v) { return (int)Math.Round(v * Dpi / 96f); }
+        static int Px(int v) { return Brand.Px(v); }
 
         // Positions are in 96-DPI units inside a container of the given width; mirrored for Arabic.
         Rectangle At(int x, int y, int w, int h, int containerWidth)
@@ -959,13 +1752,12 @@ namespace ValSyncNile
         void ApplyLanguage()
         {
             RightToLeft = L.Rtl ? RightToLeft.Yes : RightToLeft.No;
-            StringAlignment near = L.Rtl ? StringAlignment.Far : StringAlignment.Near;
             const int W = 440, CW = 400;
 
             Place(title, 76, 14, 260, 36, W);
             Place(subtitle, 78, 50, 270, 22, W);
             Place(langButton, 340, 26, 82, 32, W);
-            title.Align = subtitle.Align = near;
+            title.Align = subtitle.Align = StringAlignment.Near;
             title.Text = L.Rtl ? "VALSYNC Nile" : "VALSYNC  NILE";
             subtitle.Text = L.T("subtitle");
             langButton.Text = L.T("lang");
@@ -977,30 +1769,48 @@ namespace ValSyncNile
             Place(redetect, 70, 392, 300, 24, W);
 
             Place(card, 20, 426, CW, 206, W);
-            Place(websitesLabel, 16, 14, 368, 20, CW);
+            Place(websitesLabel, 16, 14, 250, 20, CW);
+            Place(editList, 270, 14, 114, 20, CW);
             Place(webCombo, 16, 36, 368, 30, CW);
             Place(voiceLabel, 16, 78, 368, 20, CW);
             Place(voiceSeg, 16, 100, 368, 36, CW);
             Place(voiceHint, 16, 138, 368, 20, CW);
             Place(autoStart, 16, 170, 46, 24, CW);
             Place(autoStartLabel, 70, 170, 314, 24, CW);
-            websitesLabel.Align = voiceLabel.Align = voiceHint.Align = autoStartLabel.Align = near;
+            websitesLabel.Align = voiceLabel.Align = voiceHint.Align = autoStartLabel.Align = StringAlignment.Near;
+            editList.Align = StringAlignment.Far;
             websitesLabel.Text = L.T("websites");
+            editList.Text = L.T("editlist");
             voiceLabel.Text = L.T("voice");
             autoStartLabel.Text = L.T("autostart");
 
             Place(note, 20, 640, 400, 34, W);
-            Place(uninstall, 20, 674, 120, 20, W);
+            Place(uninstall, 20, 674, 110, 20, W);
+            Place(logsLink, 150, 674, 110, 20, W);
             Place(version, 300, 674, 120, 20, W);
-            uninstall.Align = near;
-            version.Align = L.Rtl ? StringAlignment.Near : StringAlignment.Far;
+            uninstall.Align = StringAlignment.Near;
+            logsLink.Align = StringAlignment.Center;
+            version.Align = StringAlignment.Far;
             uninstall.Text = L.T("uninstall");
+            logsLink.Text = L.T("logs");
+            version.Text = "v" + Engine.Version;
             redetect.Text = L.T("redetect");
+
+            AccessibleName = "VALSYNC Nile";
+            langButton.AccessibleName = L.T("lang");
+            redetect.AccessibleName = L.T("redetect");
+            uninstall.AccessibleName = L.T("uninstall");
+            logsLink.AccessibleName = L.T("logs");
+            editList.AccessibleName = L.T("editlist");
+            version.AccessibleName = L.T("update_name");
+            webCombo.AccessibleName = L.T("websites");
+            voiceSeg.AccessibleName = L.T("voice");
+            autoStart.AccessibleName = L.T("autostart");
 
             webCombo.RightToLeft = RightToLeft;
             webCombo.Items.Clear();
-            for (int i = 0; i <= Engine.WebModes; i++) webCombo.Items.Add(L.T("web" + i));
-            webCombo.SelectedIndex = settings.Web;
+            for (int i = 0; i <= Engine.WebOff; i++) webCombo.Items.Add(L.T("web" + i));
+            webCombo.SelectedIndex = Math.Max(0, Math.Min(Engine.WebOff, settings.Web));
             voiceSeg.Items = new[] { L.T("voice0"), L.T("voice1"), L.T("voice2") };
             voiceSeg.Selected = Engine.Is64 ? settings.Voice : 0;
             voiceSeg.Enabled = Engine.Is64;
@@ -1010,10 +1820,26 @@ namespace ValSyncNile
             Invalidate(true);
         }
 
+        bool HasBypassSelected()
+        {
+            if (settings.Web != Engine.WebOff) return true;
+            return Engine.Is64 && settings.Voice > 0;
+        }
+
         void RefreshState()
         {
             if (busy) return;
-            connected = !preview && Engine.IsRunning(Engine.WebService);
+            if (preview)
+            {
+                connected = false;
+                webRunning = false;
+                voiceRunning = false;
+                ShowState(StatusOrb.State.Off, null);
+                return;
+            }
+            webRunning = Engine.IsRunning(Engine.WebService);
+            voiceRunning = Engine.IsRunning(Engine.VoiceService);
+            connected = webRunning || voiceRunning;
             ShowState(connected ? StatusOrb.State.On : StatusOrb.State.Off, null);
         }
 
@@ -1024,17 +1850,47 @@ namespace ValSyncNile
             if (state == StatusOrb.State.Busy) orb.Caption = "";
             status.Text = L.T(state == StatusOrb.State.On ? "on" : state == StatusOrb.State.Busy ? "busy" : "off");
             status.Ink = state == StatusOrb.State.On ? Brand.Cyan : state == StatusOrb.State.Busy ? Brand.Gold : Brand.TextDim;
+            orb.AccessibleName = status.Text;
 
-            int mode = settings.Web == 0 ? settings.Detected : settings.Web;
-            if (state == StatusOrb.State.Busy) detail.Text = busyText;
+            if (state == StatusOrb.State.Busy)
+            {
+                detail.Text = busyText;
+            }
             else if (state == StatusOrb.State.On)
-                detail.Text = string.Format(L.T("detail_on"), mode == 0 ? 1 : mode, L.T("voice" + (Engine.Is64 ? settings.Voice : 0)));
-            else detail.Text = L.T("detail_off");
+            {
+                bool webOn = preview ? settings.Web != Engine.WebOff : webRunning;
+                bool voiceOn = preview ? (Engine.Is64 && settings.Voice > 0) : voiceRunning;
+                int mode = settings.Web == 0 ? settings.Detected : settings.Web;
+                if (mode <= 0 || mode > Engine.WebModes) mode = 1;
+                string webText = webOn
+                    ? string.Format(L.T("detail_web_on"), mode)
+                    : L.T("detail_web_off");
+                int voiceMode = settings.Voice > 0 ? settings.Voice : 2;
+                if (voiceMode > 2) voiceMode = 2;
+                string voiceText = voiceOn
+                    ? string.Format(L.T("detail_voice_on"), L.T("voice" + voiceMode))
+                    : L.T("detail_voice_off");
+                detail.Text = webText + "   ·   " + voiceText;
+            }
+            else
+            {
+                detail.Text = HasBypassSelected() ? L.T("detail_off") : L.T("detail_none");
+            }
 
             bool idle = state != StatusOrb.State.Busy;
-            connectButton.Enabled = idle;
-            connectButton.Outlined = state == StatusOrb.State.On;
-            connectButton.Text = L.T(state == StatusOrb.State.On ? "disconnect" : "connect");
+            if (state == StatusOrb.State.Busy && detecting)
+            {
+                connectButton.Enabled = true;
+                connectButton.Outlined = true;
+                connectButton.Text = L.T("cancel");
+            }
+            else
+            {
+                connectButton.Enabled = idle && (state == StatusOrb.State.On || HasBypassSelected());
+                connectButton.Outlined = state == StatusOrb.State.On;
+                connectButton.Text = L.T(state == StatusOrb.State.On ? "disconnect" : "connect");
+            }
+            connectButton.AccessibleName = connectButton.Text;
             redetect.Visible = settings.Web == 0 && settings.Detected != 0;
             redetect.Enabled = idle;
             webCombo.Enabled = idle;
@@ -1042,6 +1898,10 @@ namespace ValSyncNile
             autoStart.Enabled = idle;
             uninstall.Enabled = idle;
             langButton.Enabled = idle;
+            logsLink.Enabled = idle;
+            version.Enabled = idle;
+            editList.Enabled = idle;
+            editList.Visible = settings.Web == Engine.WebModes;
             voiceHint.Text = Engine.Is64 ? L.T("vhint" + voiceSeg.Selected) : L.T("vhint32");
             note.Text = L.T(state == StatusOrb.State.On ? "note_on" : "note_off");
             status.Invalidate();
@@ -1065,12 +1925,33 @@ namespace ValSyncNile
 
         async void OnConnectClick(object sender, EventArgs e)
         {
+            if (detecting)
+            {
+                if (cts != null)
+                {
+                    Log.Write("Detection cancelled by user");
+                    try { cts.Cancel(); } catch { }
+                }
+                return;
+            }
             if (busy) return;
             if (connected)
             {
                 SetBusy(L.T("disconnecting"));
-                await RunSafe(() => { Engine.Remove(Engine.VoiceService); Engine.Remove(Engine.WebService); return true; });
+                bool disconnected = await RunSafe(() =>
+                {
+                    bool voiceOk = Engine.Remove(Engine.VoiceService);
+                    bool webOk = Engine.Remove(Engine.WebService);
+                    return voiceOk && webOk;
+                });
                 Done();
+                if (!disconnected && CanShowUi())
+                    Message(L.T("disconnect_failed"), MessageBoxIcon.Warning);
+                return;
+            }
+            if (!HasBypassSelected())
+            {
+                ShowState(StatusOrb.State.Off, null);
                 return;
             }
             await ConnectAsync(false);
@@ -1084,107 +1965,720 @@ namespace ValSyncNile
 
         async void OnSettingChanged(object sender, EventArgs e)
         {
-            settings.Web = Math.Max(0, webCombo.SelectedIndex);
-            settings.Voice = voiceSeg.Selected;
+            int oldWeb = settings.Web, oldVoice = settings.Voice;
+            settings.Web = Math.Max(0, Math.Min(Engine.WebOff, webCombo.SelectedIndex));
+            settings.Voice = Math.Max(0, Math.Min(2, voiceSeg.Selected));
+            bool webChanged = settings.Web != oldWeb;
+            bool voiceChanged = settings.Voice != oldVoice;
             settings.Save();
             voiceHint.Text = Engine.Is64 ? L.T("vhint" + settings.Voice) : L.T("vhint32");
-            // While connected, a change applies right away.
-            if (connected && !busy) await ConnectAsync(false);
-            else ShowState(connected ? StatusOrb.State.On : StatusOrb.State.Off, null);
+            editList.Visible = settings.Web == Engine.WebModes;
+
+            if (!connected || busy)
+            {
+                ShowState(connected ? StatusOrb.State.On : StatusOrb.State.Off, null);
+                return;
+            }
+            if (!webChanged && !voiceChanged)
+            {
+                ShowState(StatusOrb.State.On, null);
+                return;
+            }
+            if (webChanged && settings.Web == 0 && settings.Detected == 0)
+            {
+                await ConnectAsync(false);
+                return;
+            }
+
+            int mode = settings.Web == 0 ? settings.Detected : settings.Web;
+            if (mode <= 0) mode = 1;
+            int voice = Engine.Is64 ? settings.Voice : 0;
+            bool webShouldRun = settings.Web != Engine.WebOff;
+            bool voiceShouldRun = voice > 0;
+            bool webActually = Engine.IsRunning(Engine.WebService);
+            bool voiceActually = Engine.IsRunning(Engine.VoiceService);
+
+            bool skipWeb = !webChanged;
+            bool skipVoice = !voiceChanged;
+            if (voiceChanged && !webChanged)
+            {
+                // Only touch ValSync if it should be running and isn't, or shouldn't be running and is.
+                skipWeb = !((webShouldRun && !webActually) || (!webShouldRun && webActually));
+            }
+            if (webChanged && !voiceChanged)
+            {
+                // Don't restart a voice service whose mode didn't change.
+                skipVoice = !(voiceShouldRun && !voiceActually);
+                if (!voiceShouldRun && Engine.Exists(Engine.VoiceService)) skipVoice = false;
+            }
+
+            SetBusy(L.T("connecting"));
+            ApplyResult result = await ApplySafe(mode, voice, settings.AutoStart, skipWeb, skipVoice);
+            Done();
+            ReportApplyResult(result, !skipWeb, !skipVoice);
         }
 
         async void OnAutoStartChanged(object sender, EventArgs e)
         {
+            if (autoStartUpdating)
+            {
+                autoStart.Checked = settings.AutoStart;
+                return;
+            }
             settings.AutoStart = autoStart.Checked;
             settings.Save();
             bool auto = settings.AutoStart;
-            await Task.Run(() => { Engine.SetAutoStart(Engine.WebService, auto); Engine.SetAutoStart(Engine.VoiceService, auto); });
+            autoStartUpdating = true;
+            try
+            {
+                await Task.Run(() =>
+                {
+                    Engine.SetAutoStart(Engine.WebService, auto);
+                    Engine.SetAutoStart(Engine.VoiceService, auto);
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Auto-start update failed: " + ex);
+                if (CanShowUi())
+                    Message(string.Format(L.T("error"), ex.Message), MessageBoxIcon.Error);
+            }
+            finally
+            {
+                autoStartUpdating = false;
+            }
         }
 
         async Task ConnectAsync(bool forceDetect)
         {
-            SetBusy(L.T("connecting"));
-            int mode = settings.Web;
-            if (mode == 0)
+            if (!connected && !HasBypassSelected())
             {
-                if (forceDetect || settings.Detected == 0)
-                {
-                    int found = await Task.Run(() => Detect());
-                    if (found < 0)
-                    {
-                        Done();
-                        Message(L.T("startfail"), MessageBoxIcon.Warning);
-                        return;
-                    }
-                    if (found == 0)
-                    {
-                        found = 1;
-                        Message(L.T("noprofile"), MessageBoxIcon.Information);
-                    }
-                    settings.Detected = found;
-                    settings.Save();
-                }
-                mode = settings.Detected;
+                ShowState(StatusOrb.State.Off, null);
+                return;
             }
+            SetBusy(L.T("connecting"));
+            bool finished = false;
+            try
+            {
+                int mode = settings.Web;
+                if (mode == 0)
+                {
+                    if (forceDetect || settings.Detected == 0)
+                    {
+                        detecting = true;
+                        cts = new CancellationTokenSource();
+                        CancellationToken token = cts.Token;
+                        ShowState(StatusOrb.State.Busy, L.T("checking"));
+                        Log.Write("Automatic detection started");
+                        int found = -1;
+                        try
+                        {
+                            try
+                            {
+                                found = await Task.Run(() => Detect(token));
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Write("Detect error: " + ex.Message);
+                                found = -1;
+                            }
+                        }
+                        finally
+                        {
+                            detecting = false;
+                            if (cts != null)
+                            {
+                                try { cts.Dispose(); } catch { }
+                                cts = null;
+                            }
+                        }
+                        if (found == -3)
+                        {
+                            Done();
+                            finished = true;
+                            return;
+                        }
+                        if (found == -2)
+                        {
+                            Done();
+                            finished = true;
+                            if (CanShowUi()) Message(L.T("nointernet"), MessageBoxIcon.Warning);
+                            return;
+                        }
+                        if (found < 0)
+                        {
+                            Done();
+                            finished = true;
+                            if (CanShowUi()) Message(L.T("startfail"), MessageBoxIcon.Warning);
+                            return;
+                        }
+                        if (found == 0)
+                        {
+                            found = 1;
+                            if (CanShowUi()) Message(L.T("noprofile"), MessageBoxIcon.Information);
+                        }
+                        settings.Detected = found;
+                        settings.Save();
+                        Log.Write("Automatic detection selected mode " + found);
+                    }
+                    mode = settings.Detected;
+                }
 
-            int voice = Engine.Is64 ? settings.Voice : 0;
-            bool auto = settings.AutoStart;
-            Progress(L.T("connecting"));
-            bool ok = await RunSafe(() => Apply(mode, voice, auto));
-            Done();
-            if (!ok) Message(L.T("startfail"), MessageBoxIcon.Warning);
+                int voice = Engine.Is64 ? settings.Voice : 0;
+                bool auto = settings.AutoStart;
+                Progress(L.T("connecting"));
+                ApplyResult result = await ApplySafe(mode, voice, auto, false, false);
+                Done();
+                finished = true;
+                ReportApplyResult(result, true, true);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Connect failed: " + ex);
+                if (!finished)
+                {
+                    Done();
+                    finished = true;
+                }
+                if (CanShowUi())
+                    Message(string.Format(L.T("error"), ex.Message), MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (!finished) Done();
+            }
         }
 
-        // Returns the first mode that opens every test site, 0 if none did, -1 if the engine never started.
-        int Detect()
+        void RestoreAfterDetect(bool webExisted, bool webWasRunning, int webMode,
+                                bool voiceExisted, bool voiceWasRunning, int voiceMode, bool auto)
+        {
+            try
+            {
+                if (webExisted)
+                {
+                    string err;
+                    if (Engine.Install(Engine.WebService, "VALSYNC Nile", "VALSYNC Nile: unblocks websites in Egypt (mode " + webMode + ").",
+                                       Engine.WebExe, Engine.WebArgs(webMode), auto, out err))
+                    {
+                        Engine.Stop(Engine.WebService);
+                        if (webWasRunning && !Engine.Start(Engine.WebService))
+                            Log.Error("Detect restore: ValSync service failed to start");
+                    }
+                    else
+                    {
+                        Log.Error("Detect restore: could not reinstall ValSync: " + err);
+                    }
+                }
+                else if (!Engine.Remove(Engine.WebService))
+                {
+                    Log.Error("Detect restore: could not remove temporary ValSync service");
+                }
+
+                if (voiceExisted)
+                {
+                    string err;
+                    if (Engine.Install(Engine.VoiceService, "VALSYNC Nile Voice", "VALSYNC Nile: unblocks game voice chat and calls in Egypt.",
+                                       Engine.VoiceExe, Engine.VoiceArgs(voiceMode), auto, out err))
+                    {
+                        Engine.Stop(Engine.VoiceService);
+                        if (voiceWasRunning && !Engine.Start(Engine.VoiceService))
+                            Log.Error("Detect restore: ValSync-Voice service failed to start");
+                    }
+                    else
+                    {
+                        Log.Error("Detect restore: could not reinstall ValSync-Voice: " + err);
+                    }
+                }
+                else if (!Engine.Remove(Engine.VoiceService))
+                {
+                    Log.Error("Detect restore: could not remove ValSync-Voice service");
+                }
+                Log.Write("Detect stopped early; restored services (webExisted=" + webExisted + ", webWasRunning=" + webWasRunning +
+                          ", voiceExisted=" + voiceExisted + ", voiceWasRunning=" + voiceWasRunning + ")");
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Detect restore failed: " + ex);
+            }
+        }
+
+        // Returns the first mode that opens every test site, 0 if none did,
+        // -1 if the engine never started, -2 if offline, -3 if cancelled.
+        int Detect(CancellationToken ct)
         {
             Progress(L.T("checking"));
-            Engine.Remove(Engine.VoiceService);
-            Engine.Stop(Engine.WebService);
-            Engine.FlushDns();
-            int total = Engine.TestUrls.Length;
-            int direct = Engine.Reachable();
-            if (direct == total) return 1; // nothing blocked here, keep the recommended mode
-
-            int best = 0, bestScore = direct, started = 0;
-            for (int i = 0; i < Engine.DetectOrder.Length; i++)
+            if (ct.IsCancellationRequested) return -3;
+            if (!Engine.Online(ct))
             {
-                int mode = Engine.DetectOrder[i];
-                Progress(string.Format(L.T("testing"), i + 1, Engine.DetectOrder.Length));
-                Engine.Install(Engine.WebService, "VALSYNC Nile", "VALSYNC Nile website unblocking (testing)",
-                               Engine.WebExe, Engine.WebArgs(mode), false);
-                if (!Engine.Start(Engine.WebService)) continue;
-                started++;
-                Thread.Sleep(800);
-                Engine.FlushDns();
-                int score = Engine.Reachable();
-                Engine.Stop(Engine.WebService);
-                if (score > bestScore) { best = mode; bestScore = score; }
-                if (score == total) break;
+                if (ct.IsCancellationRequested) return -3;
+                Log.Write("Detection aborted: no internet connection");
+                return -2;
             }
-            return started == 0 ? -1 : best;
+            if (ct.IsCancellationRequested) return -3;
+
+            // Capture the complete prior service state before mutating anything.
+            bool webExisted = Engine.Exists(Engine.WebService);
+            bool webWasRunning = webExisted && Engine.IsRunning(Engine.WebService);
+            bool voiceExisted = Engine.Exists(Engine.VoiceService);
+            bool voiceWasRunning = voiceExisted && Engine.IsRunning(Engine.VoiceService);
+            int restoreWebMode = settings.Web;
+            if (restoreWebMode <= 0 || restoreWebMode > Engine.WebModes)
+                restoreWebMode = settings.Detected > 0 && settings.Detected <= Engine.WebModes ? settings.Detected : 1;
+            int restoreVoiceMode = settings.Voice > 0 ? settings.Voice : 2;
+            if (restoreVoiceMode > 2) restoreVoiceMode = 2;
+            bool auto = settings.AutoStart;
+
+            bool succeeded = false;
+            try
+            {
+                if (ct.IsCancellationRequested) return -3;
+                Engine.Remove(Engine.VoiceService);
+                if (ct.IsCancellationRequested) return -3;
+                Engine.Stop(Engine.WebService);
+                if (ct.IsCancellationRequested) return -3;
+                Engine.FlushDns();
+
+                int total = Engine.TestUrls.Length;
+                int direct = Engine.Reachable(ct);
+                if (ct.IsCancellationRequested || direct < 0) return -3;
+                Log.Write("Direct probe score " + direct + "/" + total);
+                if (direct == total)
+                {
+                    succeeded = true;
+                    return 1; // nothing blocked here, keep the recommended mode
+                }
+
+                int best = 0, bestScore = direct, started = 0;
+                for (int i = 0; i < Engine.DetectOrder.Length; i++)
+                {
+                    if (ct.IsCancellationRequested) return -3;
+                    int mode = Engine.DetectOrder[i];
+                    Progress(string.Format(L.T("testing"), i + 1, Engine.DetectOrder.Length));
+                    string err;
+                    if (!Engine.Install(Engine.WebService, "VALSYNC Nile", "VALSYNC Nile website unblocking (testing)",
+                                        Engine.WebExe, Engine.WebArgs(mode), false, out err))
+                    {
+                        if (ct.IsCancellationRequested) return -3;
+                        continue;
+                    }
+                    if (ct.IsCancellationRequested) return -3;
+                    int score = -1;
+                    try
+                    {
+                        if (!Engine.Start(Engine.WebService))
+                        {
+                            if (ct.IsCancellationRequested) return -3;
+                            continue;
+                        }
+                        started++;
+                        if (ct.IsCancellationRequested) return -3;
+                        if (ct.WaitHandle.WaitOne(800)) return -3;
+                        Engine.FlushDns();
+                        score = Engine.Reachable(ct);
+                    }
+                    finally
+                    {
+                        Engine.Stop(Engine.WebService);
+                    }
+                    if (ct.IsCancellationRequested || score < 0) return -3;
+                    Log.Write("Mode " + mode + " score " + score + "/" + total);
+                    if (score > bestScore) { best = mode; bestScore = score; }
+                    if (score == total) break;
+                }
+                if (ct.IsCancellationRequested) return -3;
+                if (started == 0) return -1;
+                succeeded = true;
+                return best;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Detect error: " + ex.Message);
+                return -1;
+            }
+            finally
+            {
+                if (!succeeded)
+                    RestoreAfterDetect(webExisted, webWasRunning, restoreWebMode, voiceExisted, voiceWasRunning, restoreVoiceMode, auto);
+            }
         }
 
-        static bool Apply(int mode, int voice, bool auto)
+        static string JoinDetail(string existing, string detail)
         {
-            Engine.Install(Engine.WebService, "VALSYNC Nile", "VALSYNC Nile: unblocks websites in Egypt (mode " + mode + ").",
-                           Engine.WebExe, Engine.WebArgs(mode), auto);
-            Engine.Stop(Engine.WebService);
-            if (!Engine.Start(Engine.WebService)) return false;
+            if (string.IsNullOrEmpty(existing)) return detail ?? "";
+            if (string.IsNullOrEmpty(detail)) return existing;
+            return existing + " | " + detail;
+        }
 
-            if (voice > 0)
+        static ApplyResult Apply(int mode, int voice, bool auto, bool skipWeb, bool skipVoice)
+        {
+            var result = new ApplyResult();
+            if (!skipWeb)
             {
-                Engine.Install(Engine.VoiceService, "VALSYNC Nile Voice", "VALSYNC Nile: unblocks game voice chat and calls in Egypt.",
-                               Engine.VoiceExe, Engine.VoiceArgs(voice), auto);
-                Engine.Stop(Engine.VoiceService);
-                if (!Engine.Start(Engine.VoiceService)) return false;
+                try
+                {
+                    if (mode == Engine.WebOff)
+                    {
+                        if (!Engine.Remove(Engine.WebService))
+                        {
+                            result.WebOk = false;
+                            result.WebRemovalFailed = true;
+                            result.ErrorDetail = JoinDetail(result.ErrorDetail, "ValSync service could not be removed");
+                        }
+                        else
+                        {
+                            Log.Write("Websites bypass set to off (ValSync removed)");
+                        }
+                    }
+                    else
+                    {
+                        string err;
+                        if (!Engine.Install(Engine.WebService, "VALSYNC Nile", "VALSYNC Nile: unblocks websites in Egypt (mode " + mode + ").",
+                                            Engine.WebExe, Engine.WebArgs(mode), auto, out err))
+                        {
+                            result.WebOk = false;
+                            result.ErrorDetail = JoinDetail(result.ErrorDetail, err);
+                        }
+                        else
+                        {
+                            Engine.Stop(Engine.WebService);
+                            if (!Engine.Start(Engine.WebService))
+                            {
+                                result.WebOk = false;
+                                result.ErrorDetail = JoinDetail(result.ErrorDetail, "ValSync service failed to start");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    result.WebOk = false;
+                    result.ErrorDetail = JoinDetail(result.ErrorDetail, ex.Message);
+                    Log.Write("Apply web error: " + ex.Message);
+                }
             }
-            else
+            if (!skipVoice)
             {
-                Engine.Remove(Engine.VoiceService);
+                try
+                {
+                    if (voice > 0)
+                    {
+                        string err;
+                        if (!Engine.Install(Engine.VoiceService, "VALSYNC Nile Voice", "VALSYNC Nile: unblocks game voice chat and calls in Egypt.",
+                                            Engine.VoiceExe, Engine.VoiceArgs(voice), auto, out err))
+                        {
+                            result.VoiceOk = false;
+                            result.ErrorDetail = JoinDetail(result.ErrorDetail, err);
+                        }
+                        else
+                        {
+                            Engine.Stop(Engine.VoiceService);
+                            if (!Engine.Start(Engine.VoiceService))
+                            {
+                                result.VoiceOk = false;
+                                result.ErrorDetail = JoinDetail(result.ErrorDetail, "ValSync-Voice service failed to start");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (!Engine.Remove(Engine.VoiceService))
+                        {
+                            result.VoiceOk = false;
+                            result.VoiceRemovalFailed = true;
+                            result.ErrorDetail = JoinDetail(result.ErrorDetail, "ValSync-Voice service could not be removed");
+                        }
+                        else
+                        {
+                            Log.Write("Voice bypass set to off (ValSync-Voice removed)");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    result.VoiceOk = false;
+                    result.ErrorDetail = JoinDetail(result.ErrorDetail, ex.Message);
+                    Log.Write("Apply voice error: " + ex.Message);
+                }
             }
             Engine.FlushDns();
-            return true;
+            return result;
+        }
+
+        async Task<ApplyResult> ApplySafe(int mode, int voice, bool auto, bool skipWeb, bool skipVoice)
+        {
+            try
+            {
+                return await Task.Run(() => Apply(mode, voice, auto, skipWeb, skipVoice));
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Apply failed: " + ex.Message);
+                var r = new ApplyResult();
+                r.WebOk = skipWeb;
+                r.VoiceOk = skipVoice;
+                r.ErrorDetail = ex.Message;
+                return r;
+            }
+        }
+
+        void ReportApplyResult(ApplyResult result, bool triedWeb, bool triedVoice)
+        {
+            if (result == null) return;
+            bool webFail = triedWeb && !result.WebOk;
+            bool voiceFail = triedVoice && !result.VoiceOk;
+            if (!webFail && !voiceFail) return;
+            string text;
+            if (result.WebRemovalFailed && result.VoiceRemovalFailed) text = L.T("remove_fail");
+            else if (result.WebRemovalFailed && !voiceFail) text = L.T("web_remove_fail");
+            else if (result.VoiceRemovalFailed && !webFail) text = L.T("voice_remove_fail");
+            else if (webFail && voiceFail) text = L.T("startfail");
+            else if (voiceFail) text = L.T("voice_fail");
+            else text = L.T("web_fail");
+            if (!string.IsNullOrEmpty(result.ErrorDetail)) text += "\n\n" + result.ErrorDetail;
+            if (CanShowUi()) Message(text, MessageBoxIcon.Warning);
+        }
+
+        void OnEditListClick(object sender, EventArgs e)
+        {
+            if (busy) return;
+            try
+            {
+                string path = Engine.EnsureBlacklist();
+                Process.Start("notepad.exe", "\"" + path + "\"");
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Edit list failed: " + ex.Message);
+                ShowError(ex);
+            }
+        }
+
+        void OnLogsClick(object sender, EventArgs e)
+        {
+            if (busy) return;
+            try
+            {
+                if (File.Exists(Log.FilePath))
+                    Process.Start("notepad.exe", "\"" + Log.FilePath + "\"");
+                else
+                {
+                    Engine.EnsureOwnedDirectory(Engine.Dir);
+                    Process.Start("explorer.exe", "\"" + Engine.Dir + "\"");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Open logs failed: " + ex.Message);
+                ShowError(ex);
+            }
+        }
+
+        static void SkipJsonWhitespace(string json, ref int i)
+        {
+            while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+        }
+
+        static bool TryReadJsonString(string json, ref int i, out string value)
+        {
+            value = null;
+            if (json == null || i >= json.Length || json[i] != '"') return false;
+            i++;
+            var sb = new StringBuilder();
+            while (i < json.Length)
+            {
+                char c = json[i++];
+                if (c == '"')
+                {
+                    value = sb.ToString();
+                    return true;
+                }
+                if (c == '\\')
+                {
+                    if (i >= json.Length) return false;
+                    char esc = json[i++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                        {
+                            if (i + 4 > json.Length) return false;
+                            int code;
+                            if (!int.TryParse(json.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                                return false;
+                            sb.Append((char)code);
+                            i += 4;
+                            break;
+                        }
+                        default:
+                            return false;
+                    }
+                }
+                else if (c < ' ')
+                {
+                    return false;
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return false;
+        }
+
+        static bool SkipJsonValue(string json, ref int i)
+        {
+            SkipJsonWhitespace(json, ref i);
+            if (i >= json.Length) return false;
+            char c = json[i];
+            if (c == '"')
+            {
+                string ignored;
+                return TryReadJsonString(json, ref i, out ignored);
+            }
+            if (c == '{' || c == '[')
+            {
+                char open = c, close = c == '{' ? '}' : ']';
+                int depth = 0;
+                while (i < json.Length)
+                {
+                    c = json[i];
+                    if (c == '"')
+                    {
+                        string ignored;
+                        if (!TryReadJsonString(json, ref i, out ignored)) return false;
+                        continue;
+                    }
+                    if (c == open) depth++;
+                    else if (c == close)
+                    {
+                        depth--;
+                        i++;
+                        if (depth == 0) return true;
+                        continue;
+                    }
+                    i++;
+                }
+                return false;
+            }
+            int start = i;
+            while (i < json.Length && json[i] != ',' && json[i] != '}' && json[i] != ']' && !char.IsWhiteSpace(json[i])) i++;
+            return i > start;
+        }
+
+        static string ExtractJsonString(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return null;
+            int i = 0;
+            SkipJsonWhitespace(json, ref i);
+            if (i >= json.Length || json[i] != '{') return null;
+            i++;
+            while (i < json.Length)
+            {
+                SkipJsonWhitespace(json, ref i);
+                if (i >= json.Length) return null;
+                if (json[i] == '}') return null;
+                if (json[i] == ',') { i++; continue; }
+                string name;
+                if (!TryReadJsonString(json, ref i, out name)) return null;
+                SkipJsonWhitespace(json, ref i);
+                if (i >= json.Length || json[i] != ':') return null;
+                i++;
+                SkipJsonWhitespace(json, ref i);
+                if (string.Equals(name, key, StringComparison.Ordinal))
+                {
+                    string value;
+                    if (TryReadJsonString(json, ref i, out value)) return value;
+                    return null;
+                }
+                if (!SkipJsonValue(json, ref i)) return null;
+            }
+            return null;
+        }
+
+        static Version ParseVersionTag(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return null;
+            string t = tag.Trim();
+            if (t.StartsWith("v", StringComparison.OrdinalIgnoreCase)) t = t.Substring(1);
+            int cut = t.IndexOfAny(new[] { '-', '+', ' ' });
+            if (cut >= 0) t = t.Substring(0, cut);
+            Version v;
+            return Version.TryParse(t, out v) ? v : null;
+        }
+
+        static Version NormalizeVersion(Version version)
+        {
+            if (version == null) return null;
+            int major = version.Major < 0 ? 0 : version.Major;
+            int minor = version.Minor < 0 ? 0 : version.Minor;
+            int build = version.Build < 0 ? 0 : version.Build;
+            int revision = version.Revision < 0 ? 0 : version.Revision;
+            return new Version(major, minor, build, revision);
+        }
+
+        async void OnVersionClick(object sender, EventArgs e)
+        {
+            if (busy || checkingUpdate) return;
+            checkingUpdate = true;
+            var updateTokenSource = new CancellationTokenSource();
+            updateCts = updateTokenSource;
+            try
+            {
+                string json = await Task.Run(() => Engine.FetchLatestRelease(updateTokenSource.Token));
+                if (!CanShowUi() || updateTokenSource.IsCancellationRequested) return;
+                string tag = ExtractJsonString(json, "tag_name");
+                string url = ExtractJsonString(json, "html_url");
+                if (string.IsNullOrEmpty(url)) url = "https://github.com/AbdullahElTiby/ValSync-Nile/releases/latest";
+                Uri releaseUri;
+                if (!Uri.TryCreate(url, UriKind.Absolute, out releaseUri) ||
+                    !string.Equals(releaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(releaseUri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Error("Update check returned invalid release URL: " + url);
+                    if (CanShowUi()) Message(L.T("update_error"), MessageBoxIcon.Information);
+                    return;
+                }
+                Version latest = NormalizeVersion(ParseVersionTag(tag));
+                Version current = NormalizeVersion(new Version(Engine.Version));
+                if (latest == null)
+                {
+                    if (CanShowUi()) Message(L.T("update_error"), MessageBoxIcon.Information);
+                    return;
+                }
+                Log.Write("Update check: current=" + current + ", latest=" + latest);
+                if (latest.CompareTo(current) <= 0)
+                {
+                    if (CanShowUi()) Message(string.Format(L.T("update_uptodate"), Engine.Version), MessageBoxIcon.Information);
+                    return;
+                }
+                string msg = string.Format(L.T("update_available"), tag, Engine.Version);
+                if (!CanShowUi()) return;
+                DialogResult res = MessageBox.Show(this, msg, "VALSYNC Nile", MessageBoxButtons.YesNo, MessageBoxIcon.Information,
+                    MessageBoxDefaultButton.Button1, L.Rtl ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : 0);
+                if (res == DialogResult.Yes && CanShowUi() && !updateTokenSource.IsCancellationRequested)
+                    Process.Start(new ProcessStartInfo(releaseUri.AbsoluteUri) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                if (!updateTokenSource.IsCancellationRequested)
+                {
+                    Log.Write("Update check failed: " + ex.Message);
+                    if (CanShowUi()) Message(L.T("update_error"), MessageBoxIcon.Information);
+                }
+            }
+            finally
+            {
+                if (ReferenceEquals(updateCts, updateTokenSource)) updateCts = null;
+                checkingUpdate = false;
+                try { updateTokenSource.Dispose(); } catch { }
+            }
         }
 
         async void OnUninstallClick(object sender, EventArgs e)
@@ -1194,17 +2688,52 @@ namespace ValSyncNile
                                 MessageBoxDefaultButton.Button2, L.Rtl ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : 0) != DialogResult.Yes)
                 return;
             SetBusy(L.T("disconnecting"));
-            await RunSafe(() =>
+            Log.Write("Uninstall requested");
+            string failure = null;
+            bool removedAll = await RunSafe(() =>
             {
-                Engine.Remove(Engine.VoiceService);
-                Engine.Remove(Engine.WebService);
-                Engine.RemoveDrivers();
-                try { Directory.Delete(Engine.Dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                return true;
+                bool ok = true;
+                if (!Engine.Remove(Engine.VoiceService))
+                {
+                    ok = false;
+                    failure = JoinDetail(failure, "ValSync-Voice service could not be removed");
+                }
+                if (!Engine.Remove(Engine.WebService))
+                {
+                    ok = false;
+                    failure = JoinDetail(failure, "ValSync service could not be removed");
+                }
+                if (!Engine.RemoveDrivers())
+                {
+                    ok = false;
+                    failure = JoinDetail(failure, "WinDivert driver services could not be removed");
+                }
+                try
+                {
+                    if (Directory.Exists(Engine.Dir))
+                        Directory.Delete(Engine.Dir, true);
+                }
+                catch (Exception ex)
+                {
+                    ok = false;
+                    Log.Error("Uninstall could not delete " + Engine.Dir + ": " + ex.Message);
+                    failure = JoinDetail(failure, Engine.Dir + " could not be deleted: " + ex.Message);
+                }
+                if (ok) Log.Write("Uninstall complete");
+                else Log.Error("Uninstall incomplete: " + failure);
+                return ok;
             });
             busy = false;
-            Message(L.T("uninstalled"), MessageBoxIcon.Information);
-            Close();
+            if (removedAll)
+            {
+                if (CanShowUi()) Message(L.T("uninstalled"), MessageBoxIcon.Information);
+                Close();
+                return;
+            }
+            if (failure == null) failure = "One or more items could not be removed.";
+            if (!CanShowUi()) return;
+            RefreshState();
+            Message(string.Format(L.T("uninstall_incomplete"), failure), MessageBoxIcon.Warning);
         }
 
         async Task<bool> RunSafe(Func<bool> work)
@@ -1215,6 +2744,7 @@ namespace ValSyncNile
             }
             catch (Exception ex)
             {
+                Log.Write("Operation error: " + ex);
                 ShowError(ex);
                 return false;
             }
@@ -1223,13 +2753,25 @@ namespace ValSyncNile
         void Done()
         {
             busy = false;
+            detecting = false;
             RefreshState();
+            if (closeAfterWork)
+            {
+                closeAfterWork = false;
+                Close();
+            }
         }
 
-        void ShowError(Exception ex) { Message(string.Format(L.T("error"), ex.Message), MessageBoxIcon.Error); }
+        void ShowError(Exception ex)
+        {
+            Log.Write("Error: " + ex);
+            if (!CanShowUi()) return;
+            Message(string.Format(L.T("error"), ex.Message), MessageBoxIcon.Error);
+        }
 
         void Message(string text, MessageBoxIcon icon)
         {
+            if (!CanShowUi()) return;
             MessageBox.Show(this, text, "VALSYNC Nile", MessageBoxButtons.OK, icon, MessageBoxDefaultButton.Button1,
                             L.Rtl ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : 0);
         }

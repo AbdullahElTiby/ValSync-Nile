@@ -52,6 +52,7 @@ foreach ($dir in 'x86', 'x86_64', 'voice', 'licenses') {
     }
 }
 Add-Res (Join-Path $root 'egypt-blacklist.txt') 'engine/egypt-blacklist.txt'
+Add-Res (Join-Path $root 'LICENSE') 'engine/licenses/LICENSE-valsync-nile.txt'
 Add-Res (Join-Path $gui 'assets\OFL.txt') 'engine/licenses/LICENSE-fonts-OFL.txt'
 Add-Res (Join-Path $gui 'assets\big_shoulders_display_bold.ttf') 'font/display.ttf'
 Add-Res (Join-Path $gui 'assets\barlow_condensed_medium.ttf') 'font/ui.ttf'
